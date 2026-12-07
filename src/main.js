@@ -183,6 +183,7 @@ function normalizeSnapshot(snapshot) {
       ...band,
       type: apiBandTypeToUi(band.type),
       memberIds: uniqueIds(band.memberIds),
+      memberJoins: band.memberJoins || [],
     })),
     individualCourses: (snapshot.individualCourses || []).map((course) => ({ active: true, sharedSlot: false, ...course })),
     attendance: normalizeAttendanceEntries(snapshot.attendance),
@@ -245,16 +246,40 @@ function isoWeekNumber(value) {
 }
 
 function automaticTermForYear(terms, year, now = new Date()) {
-  const orderedTerms = [...(terms || [])].sort((left, right) => (
+  const sortedTerms = orderedTerms(terms);
+  if (!sortedTerms.length) return null;
+  if (Number(year) < now.getFullYear()) return sortedTerms[sortedTerms.length - 1];
+  if (Number(year) > now.getFullYear()) return sortedTerms[0];
+  const currentWeek = isoWeekNumber(now);
+  return sortedTerms.find((term) => currentWeek >= term.startWeek && currentWeek <= term.endWeek)
+    || [...sortedTerms].reverse().find((term) => currentWeek >= term.startWeek)
+    || sortedTerms[0];
+}
+
+function orderedTerms(terms) {
+  return [...(terms || [])].sort((left, right) => (
     Number(left.displayOrder || left.startWeek) - Number(right.displayOrder || right.startWeek)
   ));
-  if (!orderedTerms.length) return null;
-  if (Number(year) < now.getFullYear()) return orderedTerms[orderedTerms.length - 1];
-  if (Number(year) > now.getFullYear()) return orderedTerms[0];
-  const currentWeek = isoWeekNumber(now);
-  return orderedTerms.find((term) => currentWeek >= term.startWeek && currentWeek <= term.endWeek)
-    || [...orderedTerms].reverse().find((term) => currentWeek >= term.startWeek)
-    || orderedTerms[0];
+}
+
+/**
+ * Trimestre d'entrée proposé pour un nouveau membre : le trimestre en cours, ou « depuis le début » ("")
+ * s'il s'agit du premier. Un membre entré après le premier trimestre ne paie pas la cotisation annuelle.
+ */
+function defaultJoinTermId(terms, year, now = new Date()) {
+  const term = automaticTermForYear(terms, year, now);
+  return term && term.id !== orderedTerms(terms)[0]?.id ? term.id : "";
+}
+
+/** { musicianId: termId } → liste memberJoins de l'API, limitée aux membres et sans les « depuis le début ». */
+function toMemberJoins(memberIds, joinTerms) {
+  return uniqueIds(memberIds)
+    .filter((musicianId) => joinTerms?.[musicianId])
+    .map((musicianId) => ({ musicianId, joinedTermId: joinTerms[musicianId] }));
+}
+
+function memberJoinTermsOf(band) {
+  return Object.fromEntries((band?.memberJoins || []).map((join) => [join.musicianId, join.joinedTermId]));
 }
 
 const MONTH_LABEL = new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric" });
@@ -573,6 +598,7 @@ const app = createApp({
       teacherId: "teacher-yann",
       weekday: "Mardi",
       memberIds: [],
+      memberJoinTerms: {},
       startTime: "",
       durationMinutes: DEFAULT_GROUP_MINUTES,
     });
@@ -995,6 +1021,9 @@ const app = createApp({
       }));
       return [...members, ...others];
     });
+
+    /** Trimestres proposés comme entrée en cours d'année (le premier vaut « début d'année »). */
+    const groupJoinTermOptions = computed(() => orderedTerms(state.settings.terms).slice(1));
 
     const groupFormDirty = computed(() => JSON.stringify(groupForm) !== groupFormSnapshot.value);
     const musicianFormDirty = computed(() => musicianFormOpen.value && JSON.stringify(musicianForm) !== musicianFormSnapshot.value);
@@ -2543,16 +2572,23 @@ const app = createApp({
         const contains = band.memberIds.includes(musicianId);
         if (shouldContain && !contains) {
           band.memberIds = uniqueIds([...band.memberIds, musicianId]);
+          const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
+          band.memberJoins = [
+            ...(band.memberJoins || []).filter((join) => join.musicianId !== musicianId),
+            ...(termId ? [{ musicianId, joinedTermId: termId }] : []),
+          ];
           changedBands.push(band);
         }
         if (!shouldContain && contains) {
           band.memberIds = uniqueIds(band.memberIds.filter((id) => id !== musicianId));
+          band.memberJoins = (band.memberJoins || []).filter((join) => join.musicianId !== musicianId);
           changedBands.push(band);
         }
       });
 
       const savedBands = await Promise.all(changedBands.map((band) => requestResource("PUT", `bands/${band.id}/members`, {
         memberIds: band.memberIds,
+        memberJoins: toMemberJoins(band.memberIds, memberJoinTermsOf(band)),
       })));
       savedBands.filter(Boolean).forEach((savedBand) => {
         const band = state.bands.find((item) => item.id === savedBand.id);
@@ -2654,6 +2690,7 @@ const app = createApp({
         startTime: band.startTime || "",
         durationMinutes: band.durationMinutes || DEFAULT_GROUP_MINUTES,
         memberIds: uniqueIds(band.memberIds),
+        memberJoinTerms: memberJoinTermsOf(band),
       });
       groupFormSnapshot.value = JSON.stringify(groupForm);
     }
@@ -2689,6 +2726,7 @@ const app = createApp({
         startTime: "",
         durationMinutes: DEFAULT_GROUP_MINUTES,
         memberIds: [],
+        memberJoinTerms: {},
       });
       groupFormSnapshot.value = JSON.stringify(groupForm);
     }
@@ -2727,6 +2765,7 @@ const app = createApp({
         startTime: groupForm.startTime || null,
         durationMinutes: groupForm.type === "workshop" ? null : groupForm.durationMinutes,
         memberIds: uniqueIds(groupForm.memberIds),
+        memberJoins: toMemberJoins(groupForm.memberIds, groupForm.memberJoinTerms),
       };
       const savedBand = await requestResource(
         existing ? "PUT" : "POST",
@@ -2872,9 +2911,24 @@ const app = createApp({
 
     function toggleGroupMember(musicianId) {
       if (!can("GROUPS_WRITE")) return;
-      groupForm.memberIds = groupForm.memberIds.includes(musicianId)
-        ? groupForm.memberIds.filter((id) => id !== musicianId)
-        : uniqueIds([...groupForm.memberIds, musicianId]);
+      const joinTerms = { ...groupForm.memberJoinTerms };
+      if (groupForm.memberIds.includes(musicianId)) {
+        groupForm.memberIds = groupForm.memberIds.filter((id) => id !== musicianId);
+        delete joinTerms[musicianId];
+      } else {
+        groupForm.memberIds = uniqueIds([...groupForm.memberIds, musicianId]);
+        const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
+        if (termId) joinTerms[musicianId] = termId;
+      }
+      groupForm.memberJoinTerms = joinTerms;
+    }
+
+    function setGroupMemberJoinTerm(musicianId, termId) {
+      if (!can("GROUPS_WRITE")) return;
+      const joinTerms = { ...groupForm.memberJoinTerms };
+      if (termId) joinTerms[musicianId] = termId;
+      else delete joinTerms[musicianId];
+      groupForm.memberJoinTerms = joinTerms;
     }
 
     async function prepareAllStudentInvoices() {
@@ -4663,6 +4717,8 @@ const app = createApp({
       toggleMusicianBand,
       setMusicianWorkshop,
       toggleGroupMember,
+      setGroupMemberJoinTerm,
+      groupJoinTermOptions,
       pickGroup,
       startNewGroup,
       cancelGroupEdit,
@@ -6211,7 +6267,7 @@ const app = createApp({
                   <ul v-if="groupMemberRows.length" class="member-checklist">
                     <template v-for="row in groupMemberRows" :key="row.musician.id">
                       <li v-if="row.firstOther" class="member-separator" aria-hidden="true">Autres musiciens</li>
-                      <li>
+                      <li :class="{ 'member-joined-row': row.checked && groupJoinTermOptions.length }">
                         <label :class="['member-check', { checked: row.checked }]">
                           <input type="checkbox" :checked="row.checked" :disabled="!can('GROUPS_WRITE')" @change="toggleGroupMember(row.musician.id)" />
                           <span class="person-avatar" aria-hidden="true">{{ personInitials(row.musician) }}</span>
@@ -6221,6 +6277,21 @@ const app = createApp({
                           </span>
                           <span v-if="row.otherBands" class="member-other">{{ row.otherBands }}</span>
                         </label>
+                        <div v-if="row.checked && groupJoinTermOptions.length" class="member-join">
+                          <label>
+                            <span>Membre depuis</span>
+                            <select
+                              :value="groupForm.memberJoinTerms[row.musician.id] || ''"
+                              :disabled="!can('GROUPS_WRITE')"
+                              :aria-label="'Trimestre d’entrée de ' + fullName(row.musician)"
+                              @change="setGroupMemberJoinTerm(row.musician.id, $event.target.value)"
+                            >
+                              <option value="">le début de l’année</option>
+                              <option v-for="term in groupJoinTermOptions" :key="term.id" :value="term.id">{{ term.name }}</option>
+                            </select>
+                          </label>
+                          <small v-if="groupForm.memberJoinTerms[row.musician.id]">sans cotisation annuelle</small>
+                        </div>
                       </li>
                     </template>
                   </ul>
