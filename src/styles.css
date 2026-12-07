@@ -5676,6 +5676,59 @@ input.switch:checked::after {
   white-space: nowrap;
 }
 
+/* Trimestre d'entrée d'un membre, sous sa ligne : mêmes colonnes que .member-check, contenu sous le nom. */
+.member-joined-row .member-check {
+  border-bottom: 0;
+}
+
+.member-join {
+  display: grid;
+  grid-template-columns: 18px 34px minmax(0, 1fr);
+  gap: 10px;
+  padding: 0 12px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--petrol-tint) 60%, var(--card));
+}
+
+.member-join label,
+.member-join small {
+  grid-column: 3;
+}
+
+.member-join label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.member-join select {
+  width: auto;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.member-join small {
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.member-checklist li:last-child .member-join {
+  border-bottom: 0;
+}
+
+@media (pointer: coarse) {
+  .member-join select {
+    min-height: var(--control-height);
+  }
+}
+
 .member-separator {
   padding: 6px 12px;
   border-bottom: 1px solid var(--line-soft);
