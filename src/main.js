@@ -471,12 +471,11 @@ const app = createApp({
     const authSession = ref(loadStoredAuthSession());
     const apiStatus = ref(authSession.value ? "connecté" : "déconnecté");
     const currentUser = ref(normalizeAuthUser(authSession.value?.user));
-    const apiBase = ref(API_BASE);
     const sessionTransport = createSessionTransport({
       getSession: () => authSession.value,
       applySession: storeAuthSession,
       clearSession: clearAuthSession,
-      getApiBase: () => apiBase.value,
+      getApiBase: () => API_BASE,
     });
     const loginError = ref("");
     const authLoading = ref(false);
@@ -526,9 +525,11 @@ const app = createApp({
     const studentInvoiceDocuments = ref([]);
     const studentInvoiceSummaryDocument = ref(null);
     const markingStudentInvoicesSent = ref(false);
-    const studentInvoicesToSend = computed(() => studentInvoiceDocuments.value.filter(
-      document => document.type === "STUDENT_INVOICE" && document.musicianId && document.status === "GENERATED",
-    ));
+    // Factures validées qui correspondent encore au montant dû : une facture en écart se corrige ou s'annule
+    // avant d'être marquée envoyée (une fois envoyée, elle ne s'annule plus, elle se crédite).
+    const studentInvoicesToSend = computed(() => studentInvoiceItems.value
+      .filter((item) => item.step === "GENERATED" && !item.mismatch)
+      .map((item) => item.document));
     const teacherInvoiceRequestDocuments = ref([]);
     const teacherEndWeeks = reactive({});
     const documentHistory = ref([]);
@@ -1960,15 +1961,42 @@ const app = createApp({
       { key: "SENT", label: "Envoyées", hint: "terminé" },
     ];
 
-    const studentInvoiceItems = computed(() => billableStudentRows.value.map((row) => {
+    /**
+     * Élèves qui ont une facture en cours sur le trimestre mais plus rien à payer (membre de groupe entré plus tard
+     * dans l'année, retiré du groupe…) : sans eux, leur facture validée resterait invisible et impossible à annuler.
+     */
+    const unbilledStudentInvoiceRows = computed(() => {
+      const billedIds = new Set(billableStudentRows.value.map((row) => row.musician.id));
+      return studentInvoiceDocuments.value
+        .filter((document) => !billedIds.has(document.musicianId))
+        .map((document) => ({
+          ...buildMusicianAccountingRow(
+            musiciansById.value[document.musicianId] || { id: document.musicianId, firstName: "Élève", lastName: "archivé" },
+            null,
+          ),
+          courseDue: 0,
+          groupFee: 0,
+          totalDue: 0,
+          nothingDue: true,
+        }));
+    });
+
+    const studentInvoiceItems = computed(() => [...billableStudentRows.value, ...unbilledStudentInvoiceRows.value].map((row) => {
       const document = documentForMusician(row.musician.id);
       const step = studentInvoiceStep(document);
-      // Facture émise qui ne correspond plus aux présences (ex. présences corrigées après facturation).
+      // Facture émise qui ne correspond plus au montant dû (présences corrigées, membre entré plus tard…).
       const billedAmount = ["GENERATED", "SENT"].includes(step) ? Number(document.totalAmount) : null;
       const mismatch = billedAmount !== null && Number.isFinite(billedAmount)
         && Math.round(billedAmount * 100) !== Math.round(Number(row.totalDue) * 100);
       return { ...row, document, step, billedAmount, mismatch };
     }));
+
+    /** PDF global validé dont le total ne correspond plus au total du trimestre calculé par le backend. */
+    const studentSummaryStale = computed(() => {
+      const summary = studentInvoiceSummaryDocument.value;
+      if (summary?.status !== "GENERATED" || studentTotal.value === null) return false;
+      return Math.round(Number(summary.totalAmount) * 100) !== Math.round(Number(studentTotal.value) * 100);
+    });
 
     const studentInvoiceSteps = computed(() => {
       const steps = STUDENT_INVOICE_STEPS.map((step) => ({
@@ -3027,7 +3055,7 @@ const app = createApp({
     }
 
     function documentDownloadUrl(document) {
-      return document?.id ? `${apiBase.value}/documents/${document.id}` : "";
+      return document?.id ? `${API_BASE}/documents/${document.id}` : "";
     }
 
     function documentForMusician(musicianId) {
@@ -3104,10 +3132,18 @@ const app = createApp({
       }))) return;
       markingStudentInvoicesSent.value = true;
       try {
-        const updated = await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/sent`, null, {
-          errorMessage: "Les factures n’ont pas pu être marquées comme envoyées",
-          preserveApiStatus: true,
-        });
+        const toSend = studentInvoicesToSend.value;
+        const generatedCount = studentInvoiceDocuments.value.filter((document) => document.status === "GENERATED").length;
+        // Le marquage groupé du backend prend toutes les factures validées : en cas d'écart, on marque une à une.
+        const updated = toSend.length === generatedCount
+          ? await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/sent`, null, {
+            errorMessage: "Les factures n’ont pas pu être marquées comme envoyées",
+            preserveApiStatus: true,
+          })
+          : (await Promise.all(toSend.map((document) => requestResource("POST", `documents/${document.id}/sent`, null, {
+            errorMessage: "Une facture n’a pas pu être marquée comme envoyée",
+            preserveApiStatus: true,
+          })))).filter(Boolean);
         if (updated) {
           if (state.settings.year === year && selectedTerm.value.id === term.id) updated.forEach(replaceLoadedDocument);
           showToast(updated.length ? `${updated.length} facture(s) marquée(s) comme envoyée(s)` : "Aucune nouvelle facture à marquer comme envoyée", "success");
@@ -3129,10 +3165,35 @@ const app = createApp({
     async function cancelFinalDocument(document, reason) {
       const updated = await requestResource("POST", `documents/${document.id}/cancel`, { reason }, { successMessage: "Document annulé", errorMessage: "Annulation impossible" });
       if (updated) {
+        // Une facture annulée n'est plus en cours : elle ne reste que dans l'historique.
+        studentInvoiceDocuments.value = studentInvoiceDocuments.value.filter((item) => item.id !== updated.id);
         replaceLoadedDocument(updated);
+        if (studentInvoiceSummaryDocument.value?.id === updated.id) studentInvoiceSummaryDocument.value = null;
         documentHistory.value.push(updated);
       }
       return Boolean(updated);
+    }
+
+    /** Refait le PDF global d'un trimestre dont toutes les factures sont validées (après annulation de l'ancien). */
+    async function rebuildStudentInvoiceSummary() {
+      if (!can("BILLING_PRINT") || !ensureYearNotClosed("L'émission est verrouillée")) return;
+      const year = state.settings.year;
+      const term = selectedTerm.value;
+      if (!(await askConfirmation({
+        eyebrow: `${term.name} ${year}`,
+        title: "Refaire le PDF global ?",
+        message: "Il reprend les montants actuels du trimestre et est validé définitivement.",
+        confirmLabel: "Refaire le PDF global",
+      }))) return;
+      const summary = await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/summary`, null, {
+        errorMessage: "PDF global non généré côté backend",
+      });
+      if (!summary) return;
+      const documents = await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/finalize`, null, {
+        successMessage: "PDF global refait et validé",
+        errorMessage: "Validation du PDF global impossible",
+      });
+      if (documents) await loadTermDocuments(year, term.id);
     }
 
     async function correctFinalDocument(document, reason) {
@@ -3575,7 +3636,7 @@ const app = createApp({
       }
       authLoading.value = true;
       try {
-        const response = await fetch(`${apiBase.value}/auth/login/2fa`, {
+        const response = await fetch(`${API_BASE}/auth/login/2fa`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -4242,7 +4303,7 @@ const app = createApp({
       }
       authLoading.value = true;
       try {
-        const response = await fetch(`${apiBase.value}/auth/login`, {
+        const response = await fetch(`${API_BASE}/auth/login`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -4303,8 +4364,7 @@ const app = createApp({
       }
     }
 
-    function saveApiBase() {
-      localStorage.setItem("compta-zik-api", apiBase.value);
+    function saveAccountingYear() {
       localStorage.setItem("compta-zik-year", String(accountingYearInput.value));
       if (authSession.value) loadFromApi();
     }
@@ -4608,7 +4668,6 @@ const app = createApp({
       isFirstTerm,
       weeks,
       allYearWeeks,
-      apiBase,
       accountingYearInput,
       copySourceYear,
       apiStatus,
@@ -4729,6 +4788,8 @@ const app = createApp({
       preparedStudentInvoices,
       studentInvoiceDocuments,
       studentInvoiceSummaryDocument,
+      studentSummaryStale,
+      rebuildStudentInvoiceSummary,
       teacherInvoiceRequestDocuments,
       teacherEndWeeks,
       documentHistory,
@@ -4923,7 +4984,7 @@ const app = createApp({
       nextInstallmentNumber,
       isSlotDisabled,
       slotTakenByOtherMusician,
-      saveApiBase,
+      saveAccountingYear,
       saveProfile,
       selectAvatarFile,
       openAvatarCrop,
@@ -5319,9 +5380,8 @@ const app = createApp({
           </div>
         </form>
         <div v-if="!isAuthenticated && !mfaChallenge.active" class="api-form login-api">
-          <input v-model="apiBase" aria-label="Base API" />
           <input type="number" v-model.number="accountingYearInput" min="2000" max="2100" aria-label="Année" />
-          <button @click="saveApiBase">Appliquer</button>
+          <button @click="saveAccountingYear">Appliquer</button>
         </div>
       </section>
       <div class="toast-stack" aria-live="polite">
@@ -6468,12 +6528,12 @@ const app = createApp({
                     {{ studentStepCount('NONE') ? 'Prévisualiser les factures' : 'Régénérer les brouillons' }}
                   </button>
                   <button v-if="studentStepCount('DRAFT')" class="danger-outline-button" :disabled="yearClosed" @click="finalizeAllStudentInvoices">Valider définitivement ({{ studentStepCount('DRAFT') }})</button>
-                  <button v-if="studentInvoicesToSend.length" :class="studentStepCount('NONE') || studentStepCount('DRAFT') ? 'ghost-button' : 'primary-button'" :disabled="markingStudentInvoicesSent || yearClosed" @click="markAllStudentInvoicesSent">
+                  <button v-if="studentInvoicesToSend.length && studentInvoiceSummaryDocument && !studentSummaryStale" :class="studentStepCount('NONE') || studentStepCount('DRAFT') ? 'ghost-button' : 'primary-button'" :disabled="markingStudentInvoicesSent || yearClosed" @click="markAllStudentInvoicesSent">
                     {{ markingStudentInvoicesSent ? 'Marquage en cours…' : 'Marquer envoyées (' + studentInvoicesToSend.length + ')' }}
                   </button>
                   <span v-if="studentInvoiceMismatchCount" class="billing-flow-mismatch">
                     <svg aria-hidden="true"><use href="#icon-warning"></use></svg>
-                    {{ countLabel(studentInvoiceMismatchCount, 'facture ne correspond', 'factures ne correspondent') }} plus aux présences : à corriger.
+                    {{ countLabel(studentInvoiceMismatchCount, 'facture ne correspond', 'factures ne correspondent') }} plus au montant dû : à corriger ou annuler.
                   </span>
                   <span v-else-if="!studentStepCount('NONE') && !studentStepCount('DRAFT') && !studentInvoicesToSend.length && billableStudentRows.length" class="billing-flow-done">
                     <svg aria-hidden="true"><use href="#icon-check"></use></svg>
@@ -6483,8 +6543,28 @@ const app = createApp({
                     <svg aria-hidden="true"><use href="#icon-download"></use></svg>
                     PDF global
                   </a>
+                  <button
+                    v-if="!studentInvoiceSummaryDocument && !studentStepCount('NONE') && !studentStepCount('DRAFT') && (studentStepCount('GENERATED') || studentStepCount('SENT'))"
+                    class="primary-button"
+                    :disabled="yearClosed"
+                    @click="rebuildStudentInvoiceSummary"
+                  >Refaire le PDF global</button>
                 </div>
-                <p v-if="studentInvoicesToSend.length && can('BILLING_PRINT')" class="billing-flow-note">Transmettez le PDF global au service de facturation, puis marquez les factures validées comme envoyées.</p>
+                <p v-if="studentSummaryStale" class="billing-flow-stale">
+                  <span class="billing-flow-mismatch">
+                    <svg aria-hidden="true"><use href="#icon-warning"></use></svg>
+                    Le PDF global validé ({{ billingMoney(studentInvoiceSummaryDocument.totalAmount) }}) ne correspond plus au total du trimestre : ne le transmettez pas.
+                  </span>
+                  <button v-if="can('BILLING_PRINT') && !yearClosed && documentReasonForm.documentId !== studentInvoiceSummaryDocument.id" type="button" class="small-button" @click="openDocumentReason(studentInvoiceSummaryDocument, 'cancel')">Annuler le PDF global…</button>
+                </p>
+                <form v-if="studentInvoiceSummaryDocument && documentReasonForm.documentId === studentInvoiceSummaryDocument.id" class="reason-form billing-summary-reason" @submit.prevent="submitDocumentReason(studentInvoiceSummaryDocument)">
+                  <label :for="'reason-' + studentInvoiceSummaryDocument.id">Motif de l’annulation</label>
+                  <input :id="'reason-' + studentInvoiceSummaryDocument.id" v-model="documentReasonForm.reason" required placeholder="Ex. : factures émises par erreur" />
+                  <button type="submit" class="small-button primary">Annuler le PDF global</button>
+                  <button type="button" class="small-button" @click="closeDocumentReason">Fermer</button>
+                  <small>Annulez d’abord les factures en écart, puis refaites le PDF global.</small>
+                </form>
+                <p v-if="studentInvoicesToSend.length && studentInvoiceSummaryDocument && !studentSummaryStale && can('BILLING_PRINT')" class="billing-flow-note">Transmettez le PDF global au service de facturation, puis marquez les factures validées comme envoyées.</p>
               </section>
             </div>
 
@@ -6515,7 +6595,8 @@ const app = createApp({
                     <span class="person-avatar" aria-hidden="true">{{ personInitials(item.musician) }}</span>
                     <span class="billing-name">
                       <strong>{{ fullName(item.musician) }}</strong>
-                      <small>Cours {{ billingMoney(item.courseDue) }}<template v-if="item.groupFee"> · cotisation {{ billingMoney(item.groupFee) }}</template></small>
+                      <small v-if="item.nothingDue">Plus rien à payer ce trimestre</small>
+                      <small v-else>Cours {{ billingMoney(item.courseDue) }}<template v-if="item.groupFee"> · cotisation {{ billingMoney(item.groupFee) }}</template></small>
                     </span>
                     <span class="billing-status">
                       <span v-if="item.step !== 'NONE'" :class="['doc-pill', item.document.status.toLowerCase()]">{{ documentStatusLabel(item.document.status) }}</span>
@@ -6528,7 +6609,8 @@ const app = createApp({
                     <span class="billing-actions">
                       <a v-if="item.document?.fileName && item.step !== 'NONE'" class="icon-pill" href="#" :aria-label="'PDF de la facture de ' + fullName(item.musician)" :title="'Télécharger le PDF'" @click.prevent="downloadDocument(item.document)">PDF</a>
                       <template v-if="can('BILLING_PRINT') && !yearClosed">
-                        <button v-if="item.mismatch" type="button" class="small-button primary" @click="openDocumentReason(item.document, 'correct')">Corriger</button>
+                        <button v-if="item.mismatch && item.nothingDue && item.step === 'GENERATED'" type="button" class="small-button primary" @click="openDocumentReason(item.document, 'cancel')">Annuler…</button>
+                        <button v-else-if="item.mismatch" type="button" class="small-button primary" @click="openDocumentReason(item.document, 'correct')">Corriger</button>
                         <button v-else-if="item.step === 'GENERATED'" type="button" class="small-button primary" :disabled="markingStudentInvoicesSent" @click="markDocumentSent(item.document)">Marquer envoyée</button>
                         <button v-else-if="item.step === 'SENT'" type="button" class="small-button" @click="openDocumentReason(item.document, 'correct')">Corriger</button>
                         <span v-if="item.step === 'GENERATED'" class="billing-row-menu">
@@ -7440,9 +7522,8 @@ const app = createApp({
               <span>Quarkus / Kotlin</span>
             </div>
             <div class="api-form">
-              <input v-model="apiBase" />
               <input type="number" v-model.number="accountingYearInput" min="2000" max="2100" />
-              <button @click="saveApiBase">Reconnecter</button>
+              <button @click="saveAccountingYear">Reconnecter</button>
             </div>
           </section>
         </section>

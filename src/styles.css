@@ -7161,6 +7161,19 @@ button.expense-row.selected:hover {
   stroke-width: 2;
 }
 
+/* PDF global validé périmé : alerte et annulation sous les actions du circuit. */
+.billing-flow-stale {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 12px 0 0;
+}
+
+.billing-summary-reason {
+  margin: 12px 0 0;
+}
+
 .billing-status .billing-mismatch {
   color: var(--brass-ink);
   font-family: var(--font-ui);
