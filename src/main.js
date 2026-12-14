@@ -184,6 +184,7 @@ function normalizeSnapshot(snapshot) {
       type: apiBandTypeToUi(band.type),
       memberIds: uniqueIds(band.memberIds),
       memberJoins: band.memberJoins || [],
+      memberLeaves: band.memberLeaves || [],
     })),
     individualCourses: (snapshot.individualCourses || []).map((course) => ({ active: true, sharedSlot: false, ...course })),
     attendance: normalizeAttendanceEntries(snapshot.attendance),
@@ -280,6 +281,29 @@ function toMemberJoins(memberIds, joinTerms) {
 
 function memberJoinTermsOf(band) {
   return Object.fromEntries((band?.memberJoins || []).map((join) => [join.musicianId, join.joinedTermId]));
+}
+
+function memberLeaveTermsOf(band) {
+  return Object.fromEntries((band?.memberLeaves || []).map((leave) => [leave.musicianId, leave.leftTermId]));
+}
+
+/** { musicianId: termId } des anciens membres → liste memberLeaves de l'API. */
+function toMemberLeaves(leaveTerms) {
+  return Object.entries(leaveTerms || {})
+    .filter(([, leftTermId]) => leftTermId)
+    .map(([musicianId, leftTermId]) => ({ musicianId, leftTermId }));
+}
+
+/**
+ * Trimestre de sortie proposé pour un membre qui quitte un groupe : le trimestre en cours, s'il suit son trimestre
+ * d'entrée. Sinon "" : le musicien n'a jamais été membre sur un trimestre écoulé et il est simplement retiré.
+ */
+function defaultLeaveTermId(terms, year, joinedTermId, now = new Date()) {
+  const sortedTerms = orderedTerms(terms);
+  const term = automaticTermForYear(terms, year, now);
+  if (!term) return "";
+  const joinIndex = joinedTermId ? sortedTerms.findIndex((item) => item.id === joinedTermId) : 0;
+  return sortedTerms.findIndex((item) => item.id === term.id) > joinIndex ? term.id : "";
 }
 
 const MONTH_LABEL = new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric" });
@@ -600,6 +624,7 @@ const app = createApp({
       weekday: "Mardi",
       memberIds: [],
       memberJoinTerms: {},
+      memberLeaveTerms: {},
       startTime: "",
       durationMinutes: DEFAULT_GROUP_MINUTES,
     });
@@ -1001,27 +1026,41 @@ const app = createApp({
       return `${course.weekday.slice(0, 3)} ${course.startTime}–${minutesToTime(end)}`;
     }
 
-    /** Membres cochés en tête, puis les autres musiciens actifs ; filtre sur le nom. */
+    /** Membres cochés en tête, puis les anciens membres, puis les autres musiciens actifs ; filtre sur le nom. */
     const groupMemberRows = computed(() => {
       const q = groupSearch.value.trim().toLowerCase();
+      const formerIds = Object.keys(groupForm.memberLeaveTerms);
+      const toRow = (musician) => ({
+        musician,
+        course: courseSummary(musician),
+        otherBands: state.bands
+          .filter((band) => band.id !== selectedGroupId.value && band.memberIds.includes(musician.id))
+          .map((band) => band.name)
+          .join(", "),
+      });
       const rows = sortByName(activeMusicians.value)
         .filter((musician) => matchesMusicianSearch(musician, q))
-        .map((musician) => ({
-          musician,
-          course: courseSummary(musician),
-          otherBands: state.bands
-            .filter((band) => band.id !== selectedGroupId.value && band.memberIds.includes(musician.id))
-            .map((band) => band.name)
-            .join(", "),
-        }));
+        .map(toRow);
       const members = rows.filter((row) => groupForm.memberIds.includes(row.musician.id)).map((row) => ({ ...row, checked: true }));
-      const others = rows.filter((row) => !groupForm.memberIds.includes(row.musician.id)).map((row, index) => ({
-        ...row,
-        checked: false,
-        firstOther: index === 0 && members.length > 0,
-      }));
-      return [...members, ...others];
+      // Un ancien membre peut être archivé : il reste listé tant qu'il compte dans un trimestre du groupe.
+      const formers = sortByName(formerIds.map((id) => musiciansById.value[id]).filter(Boolean))
+        .filter((musician) => matchesMusicianSearch(musician, q))
+        .map((musician, index) => ({ ...toRow(musician), checked: false, former: true, firstFormer: index === 0 }));
+      const others = rows.filter((row) => !groupForm.memberIds.includes(row.musician.id) && !formerIds.includes(row.musician.id))
+        .map((row, index) => ({
+          ...row,
+          checked: false,
+          firstOther: index === 0 && (members.length > 0 || formers.length > 0),
+        }));
+      return [...members, ...formers, ...others];
     });
+
+    /** Trimestres de sortie possibles : après le trimestre d'entrée du musicien. */
+    function groupLeaveTermOptions(musicianId) {
+      const joinedTermId = groupForm.memberJoinTerms[musicianId];
+      const joinIndex = joinedTermId ? groupJoinTermOptions.value.findIndex((term) => term.id === joinedTermId) : -1;
+      return groupJoinTermOptions.value.slice(joinIndex + 1);
+    }
 
     /** Trimestres proposés comme entrée en cours d'année (le premier vaut « début d'année »). */
     const groupJoinTermOptions = computed(() => orderedTerms(state.settings.terms).slice(1));
@@ -1986,7 +2025,10 @@ const app = createApp({
       const step = studentInvoiceStep(document);
       // Facture émise qui ne correspond plus au montant dû (présences corrigées, membre entré plus tard…).
       const billedAmount = ["GENERATED", "SENT"].includes(step) ? Number(document.totalAmount) : null;
+      // Une facture déjà envoyée à un élève qui ne doit plus rien ce trimestre n'est pas une erreur à créditer
+      // (cotisation payée puis départ du groupe…) : seule une facture validée non envoyée reste à annuler.
       const mismatch = billedAmount !== null && Number.isFinite(billedAmount)
+        && !(row.nothingDue && step === "SENT")
         && Math.round(billedAmount * 100) !== Math.round(Number(row.totalDue) * 100);
       return { ...row, document, step, billedAmount, mismatch };
     }));
@@ -2598,25 +2640,33 @@ const app = createApp({
           : musicianForm.bandIds.includes(band.id);
         band.memberIds = uniqueIds(band.memberIds);
         const contains = band.memberIds.includes(musicianId);
+        const wasFormer = (band.memberLeaves || []).some((leave) => leave.musicianId === musicianId);
         if (shouldContain && !contains) {
           band.memberIds = uniqueIds([...band.memberIds, musicianId]);
-          const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
-          band.memberJoins = [
-            ...(band.memberJoins || []).filter((join) => join.musicianId !== musicianId),
-            ...(termId ? [{ musicianId, joinedTermId: termId }] : []),
-          ];
+          band.memberLeaves = (band.memberLeaves || []).filter((leave) => leave.musicianId !== musicianId);
+          // Un ancien membre qui revient garde son trimestre d'entrée.
+          if (!wasFormer) {
+            const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
+            band.memberJoins = [
+              ...(band.memberJoins || []).filter((join) => join.musicianId !== musicianId),
+              ...(termId ? [{ musicianId, joinedTermId: termId }] : []),
+            ];
+          }
           changedBands.push(band);
         }
         if (!shouldContain && contains) {
           band.memberIds = uniqueIds(band.memberIds.filter((id) => id !== musicianId));
-          band.memberJoins = (band.memberJoins || []).filter((join) => join.musicianId !== musicianId);
+          const leftTermId = defaultLeaveTermId(state.settings.terms, state.settings.year, memberJoinTermsOf(band)[musicianId]);
+          if (leftTermId) band.memberLeaves = [...(band.memberLeaves || []), { musicianId, leftTermId }];
+          else band.memberJoins = (band.memberJoins || []).filter((join) => join.musicianId !== musicianId);
           changedBands.push(band);
         }
       });
 
       const savedBands = await Promise.all(changedBands.map((band) => requestResource("PUT", `bands/${band.id}/members`, {
         memberIds: band.memberIds,
-        memberJoins: toMemberJoins(band.memberIds, memberJoinTermsOf(band)),
+        memberJoins: toMemberJoins([...band.memberIds, ...Object.keys(memberLeaveTermsOf(band))], memberJoinTermsOf(band)),
+        memberLeaves: toMemberLeaves(memberLeaveTermsOf(band)),
       })));
       savedBands.filter(Boolean).forEach((savedBand) => {
         const band = state.bands.find((item) => item.id === savedBand.id);
@@ -2719,6 +2769,7 @@ const app = createApp({
         durationMinutes: band.durationMinutes || DEFAULT_GROUP_MINUTES,
         memberIds: uniqueIds(band.memberIds),
         memberJoinTerms: memberJoinTermsOf(band),
+        memberLeaveTerms: memberLeaveTermsOf(band),
       });
       groupFormSnapshot.value = JSON.stringify(groupForm);
     }
@@ -2755,6 +2806,7 @@ const app = createApp({
         durationMinutes: DEFAULT_GROUP_MINUTES,
         memberIds: [],
         memberJoinTerms: {},
+        memberLeaveTerms: {},
       });
       groupFormSnapshot.value = JSON.stringify(groupForm);
     }
@@ -2793,7 +2845,8 @@ const app = createApp({
         startTime: groupForm.startTime || null,
         durationMinutes: groupForm.type === "workshop" ? null : groupForm.durationMinutes,
         memberIds: uniqueIds(groupForm.memberIds),
-        memberJoins: toMemberJoins(groupForm.memberIds, groupForm.memberJoinTerms),
+        memberJoins: toMemberJoins([...groupForm.memberIds, ...Object.keys(groupForm.memberLeaveTerms)], groupForm.memberJoinTerms),
+        memberLeaves: toMemberLeaves(groupForm.memberLeaveTerms),
       };
       const savedBand = await requestResource(
         existing ? "PUT" : "POST",
@@ -2940,15 +2993,40 @@ const app = createApp({
     function toggleGroupMember(musicianId) {
       if (!can("GROUPS_WRITE")) return;
       const joinTerms = { ...groupForm.memberJoinTerms };
+      const leaveTerms = { ...groupForm.memberLeaveTerms };
       if (groupForm.memberIds.includes(musicianId)) {
         groupForm.memberIds = groupForm.memberIds.filter((id) => id !== musicianId);
-        delete joinTerms[musicianId];
+        // Un membre enregistré qui part devient ancien membre : sa cotisation reste comptée avant sa sortie.
+        // Un musicien coché par erreur dans cette fiche est simplement retiré.
+        const savedMember = Boolean(selectedGroup.value?.memberIds?.includes(musicianId));
+        const leftTermId = savedMember ? defaultLeaveTermId(state.settings.terms, state.settings.year, joinTerms[musicianId]) : "";
+        if (leftTermId) leaveTerms[musicianId] = leftTermId;
+        else delete joinTerms[musicianId];
+      } else if (leaveTerms[musicianId]) {
+        delete leaveTerms[musicianId];
+        groupForm.memberIds = uniqueIds([...groupForm.memberIds, musicianId]);
       } else {
         groupForm.memberIds = uniqueIds([...groupForm.memberIds, musicianId]);
         const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
         if (termId) joinTerms[musicianId] = termId;
       }
       groupForm.memberJoinTerms = joinTerms;
+      groupForm.memberLeaveTerms = leaveTerms;
+    }
+
+    /** "" retire complètement l'ancien membre (il n'a jamais fait partie du groupe). */
+    function setGroupMemberLeaveTerm(musicianId, termId) {
+      if (!can("GROUPS_WRITE")) return;
+      const leaveTerms = { ...groupForm.memberLeaveTerms };
+      if (termId) {
+        leaveTerms[musicianId] = termId;
+      } else {
+        delete leaveTerms[musicianId];
+        const joinTerms = { ...groupForm.memberJoinTerms };
+        delete joinTerms[musicianId];
+        groupForm.memberJoinTerms = joinTerms;
+      }
+      groupForm.memberLeaveTerms = leaveTerms;
     }
 
     function setGroupMemberJoinTerm(musicianId, termId) {
@@ -4777,6 +4855,8 @@ const app = createApp({
       setMusicianWorkshop,
       toggleGroupMember,
       setGroupMemberJoinTerm,
+      setGroupMemberLeaveTerm,
+      groupLeaveTermOptions,
       groupJoinTermOptions,
       pickGroup,
       startNewGroup,
@@ -6326,8 +6406,9 @@ const app = createApp({
                   <input v-model="groupSearch" class="search" type="search" placeholder="Filtrer les musiciens" aria-label="Filtrer les musiciens" />
                   <ul v-if="groupMemberRows.length" class="member-checklist">
                     <template v-for="row in groupMemberRows" :key="row.musician.id">
+                      <li v-if="row.firstFormer" class="member-separator" aria-hidden="true">Anciens membres</li>
                       <li v-if="row.firstOther" class="member-separator" aria-hidden="true">Autres musiciens</li>
-                      <li :class="{ 'member-joined-row': row.checked && groupJoinTermOptions.length }">
+                      <li :class="{ 'member-joined-row': (row.checked || row.former) && groupJoinTermOptions.length }">
                         <label :class="['member-check', { checked: row.checked }]">
                           <input type="checkbox" :checked="row.checked" :disabled="!can('GROUPS_WRITE')" @change="toggleGroupMember(row.musician.id)" />
                           <span class="person-avatar" aria-hidden="true">{{ personInitials(row.musician) }}</span>
@@ -6351,6 +6432,21 @@ const app = createApp({
                             </select>
                           </label>
                           <small v-if="groupForm.memberJoinTerms[row.musician.id]">sans cotisation annuelle</small>
+                        </div>
+                        <div v-if="row.former && groupJoinTermOptions.length" class="member-join">
+                          <label>
+                            <span>Ne fait plus partie du groupe depuis</span>
+                            <select
+                              :value="groupForm.memberLeaveTerms[row.musician.id] || ''"
+                              :disabled="!can('GROUPS_WRITE')"
+                              :aria-label="'Trimestre de sortie de ' + fullName(row.musician)"
+                              @change="setGroupMemberLeaveTerm(row.musician.id, $event.target.value)"
+                            >
+                              <option v-for="term in groupLeaveTermOptions(row.musician.id)" :key="term.id" :value="term.id">{{ term.name }}</option>
+                              <option value="">— retirer du groupe (jamais membre)</option>
+                            </select>
+                          </label>
+                          <small>{{ groupForm.memberJoinTerms[row.musician.id] ? 'Compté de son entrée à sa sortie' : 'Cotisation annuelle conservée' }}</small>
                         </div>
                       </li>
                     </template>
@@ -6595,7 +6691,7 @@ const app = createApp({
                     <span class="person-avatar" aria-hidden="true">{{ personInitials(item.musician) }}</span>
                     <span class="billing-name">
                       <strong>{{ fullName(item.musician) }}</strong>
-                      <small v-if="item.nothingDue">Plus rien à payer ce trimestre</small>
+                      <small v-if="item.nothingDue">{{ item.step === 'SENT' ? 'Facturé ' + billingMoney(item.document.totalAmount) + ' · plus rien à payer ce trimestre' : 'Plus rien à payer ce trimestre' }}</small>
                       <small v-else>Cours {{ billingMoney(item.courseDue) }}<template v-if="item.groupFee"> · cotisation {{ billingMoney(item.groupFee) }}</template></small>
                     </span>
                     <span class="billing-status">
