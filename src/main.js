@@ -184,6 +184,7 @@ function normalizeSnapshot(snapshot) {
       type: apiBandTypeToUi(band.type),
       memberIds: uniqueIds(band.memberIds),
       memberJoins: band.memberJoins || [],
+      memberLeaves: band.memberLeaves || [],
     })),
     individualCourses: (snapshot.individualCourses || []).map((course) => ({ active: true, sharedSlot: false, ...course })),
     attendance: normalizeAttendanceEntries(snapshot.attendance),
@@ -280,6 +281,29 @@ function toMemberJoins(memberIds, joinTerms) {
 
 function memberJoinTermsOf(band) {
   return Object.fromEntries((band?.memberJoins || []).map((join) => [join.musicianId, join.joinedTermId]));
+}
+
+function memberLeaveTermsOf(band) {
+  return Object.fromEntries((band?.memberLeaves || []).map((leave) => [leave.musicianId, leave.leftTermId]));
+}
+
+/** { musicianId: termId } des anciens membres → liste memberLeaves de l'API. */
+function toMemberLeaves(leaveTerms) {
+  return Object.entries(leaveTerms || {})
+    .filter(([, leftTermId]) => leftTermId)
+    .map(([musicianId, leftTermId]) => ({ musicianId, leftTermId }));
+}
+
+/**
+ * Trimestre de sortie proposé pour un membre qui quitte un groupe : le trimestre en cours, s'il suit son trimestre
+ * d'entrée. Sinon "" : le musicien n'a jamais été membre sur un trimestre écoulé et il est simplement retiré.
+ */
+function defaultLeaveTermId(terms, year, joinedTermId, now = new Date()) {
+  const sortedTerms = orderedTerms(terms);
+  const term = automaticTermForYear(terms, year, now);
+  if (!term) return "";
+  const joinIndex = joinedTermId ? sortedTerms.findIndex((item) => item.id === joinedTermId) : 0;
+  return sortedTerms.findIndex((item) => item.id === term.id) > joinIndex ? term.id : "";
 }
 
 const MONTH_LABEL = new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric" });
@@ -471,12 +495,11 @@ const app = createApp({
     const authSession = ref(loadStoredAuthSession());
     const apiStatus = ref(authSession.value ? "connecté" : "déconnecté");
     const currentUser = ref(normalizeAuthUser(authSession.value?.user));
-    const apiBase = ref(API_BASE);
     const sessionTransport = createSessionTransport({
       getSession: () => authSession.value,
       applySession: storeAuthSession,
       clearSession: clearAuthSession,
-      getApiBase: () => apiBase.value,
+      getApiBase: () => API_BASE,
     });
     const loginError = ref("");
     const authLoading = ref(false);
@@ -526,9 +549,11 @@ const app = createApp({
     const studentInvoiceDocuments = ref([]);
     const studentInvoiceSummaryDocument = ref(null);
     const markingStudentInvoicesSent = ref(false);
-    const studentInvoicesToSend = computed(() => studentInvoiceDocuments.value.filter(
-      document => document.type === "STUDENT_INVOICE" && document.musicianId && document.status === "GENERATED",
-    ));
+    // Factures validées qui correspondent encore au montant dû : une facture en écart se corrige ou s'annule
+    // avant d'être marquée envoyée (une fois envoyée, elle ne s'annule plus, elle se crédite).
+    const studentInvoicesToSend = computed(() => studentInvoiceItems.value
+      .filter((item) => item.step === "GENERATED" && !item.mismatch)
+      .map((item) => item.document));
     const teacherInvoiceRequestDocuments = ref([]);
     const teacherEndWeeks = reactive({});
     const documentHistory = ref([]);
@@ -599,6 +624,7 @@ const app = createApp({
       weekday: "Mardi",
       memberIds: [],
       memberJoinTerms: {},
+      memberLeaveTerms: {},
       startTime: "",
       durationMinutes: DEFAULT_GROUP_MINUTES,
     });
@@ -1000,27 +1026,41 @@ const app = createApp({
       return `${course.weekday.slice(0, 3)} ${course.startTime}–${minutesToTime(end)}`;
     }
 
-    /** Membres cochés en tête, puis les autres musiciens actifs ; filtre sur le nom. */
+    /** Membres cochés en tête, puis les anciens membres, puis les autres musiciens actifs ; filtre sur le nom. */
     const groupMemberRows = computed(() => {
       const q = groupSearch.value.trim().toLowerCase();
+      const formerIds = Object.keys(groupForm.memberLeaveTerms);
+      const toRow = (musician) => ({
+        musician,
+        course: courseSummary(musician),
+        otherBands: state.bands
+          .filter((band) => band.id !== selectedGroupId.value && band.memberIds.includes(musician.id))
+          .map((band) => band.name)
+          .join(", "),
+      });
       const rows = sortByName(activeMusicians.value)
         .filter((musician) => matchesMusicianSearch(musician, q))
-        .map((musician) => ({
-          musician,
-          course: courseSummary(musician),
-          otherBands: state.bands
-            .filter((band) => band.id !== selectedGroupId.value && band.memberIds.includes(musician.id))
-            .map((band) => band.name)
-            .join(", "),
-        }));
+        .map(toRow);
       const members = rows.filter((row) => groupForm.memberIds.includes(row.musician.id)).map((row) => ({ ...row, checked: true }));
-      const others = rows.filter((row) => !groupForm.memberIds.includes(row.musician.id)).map((row, index) => ({
-        ...row,
-        checked: false,
-        firstOther: index === 0 && members.length > 0,
-      }));
-      return [...members, ...others];
+      // Un ancien membre peut être archivé : il reste listé tant qu'il compte dans un trimestre du groupe.
+      const formers = sortByName(formerIds.map((id) => musiciansById.value[id]).filter(Boolean))
+        .filter((musician) => matchesMusicianSearch(musician, q))
+        .map((musician, index) => ({ ...toRow(musician), checked: false, former: true, firstFormer: index === 0 }));
+      const others = rows.filter((row) => !groupForm.memberIds.includes(row.musician.id) && !formerIds.includes(row.musician.id))
+        .map((row, index) => ({
+          ...row,
+          checked: false,
+          firstOther: index === 0 && (members.length > 0 || formers.length > 0),
+        }));
+      return [...members, ...formers, ...others];
     });
+
+    /** Trimestres de sortie possibles : après le trimestre d'entrée du musicien. */
+    function groupLeaveTermOptions(musicianId) {
+      const joinedTermId = groupForm.memberJoinTerms[musicianId];
+      const joinIndex = joinedTermId ? groupJoinTermOptions.value.findIndex((term) => term.id === joinedTermId) : -1;
+      return groupJoinTermOptions.value.slice(joinIndex + 1);
+    }
 
     /** Trimestres proposés comme entrée en cours d'année (le premier vaut « début d'année »). */
     const groupJoinTermOptions = computed(() => orderedTerms(state.settings.terms).slice(1));
@@ -1960,15 +2000,45 @@ const app = createApp({
       { key: "SENT", label: "Envoyées", hint: "terminé" },
     ];
 
-    const studentInvoiceItems = computed(() => billableStudentRows.value.map((row) => {
+    /**
+     * Élèves qui ont une facture en cours sur le trimestre mais plus rien à payer (membre de groupe entré plus tard
+     * dans l'année, retiré du groupe…) : sans eux, leur facture validée resterait invisible et impossible à annuler.
+     */
+    const unbilledStudentInvoiceRows = computed(() => {
+      const billedIds = new Set(billableStudentRows.value.map((row) => row.musician.id));
+      return studentInvoiceDocuments.value
+        .filter((document) => !billedIds.has(document.musicianId))
+        .map((document) => ({
+          ...buildMusicianAccountingRow(
+            musiciansById.value[document.musicianId] || { id: document.musicianId, firstName: "Élève", lastName: "archivé" },
+            null,
+          ),
+          courseDue: 0,
+          groupFee: 0,
+          totalDue: 0,
+          nothingDue: true,
+        }));
+    });
+
+    const studentInvoiceItems = computed(() => [...billableStudentRows.value, ...unbilledStudentInvoiceRows.value].map((row) => {
       const document = documentForMusician(row.musician.id);
       const step = studentInvoiceStep(document);
-      // Facture émise qui ne correspond plus aux présences (ex. présences corrigées après facturation).
+      // Facture émise qui ne correspond plus au montant dû (présences corrigées, membre entré plus tard…).
       const billedAmount = ["GENERATED", "SENT"].includes(step) ? Number(document.totalAmount) : null;
+      // Une facture déjà envoyée à un élève qui ne doit plus rien ce trimestre n'est pas une erreur à créditer
+      // (cotisation payée puis départ du groupe…) : seule une facture validée non envoyée reste à annuler.
       const mismatch = billedAmount !== null && Number.isFinite(billedAmount)
+        && !(row.nothingDue && step === "SENT")
         && Math.round(billedAmount * 100) !== Math.round(Number(row.totalDue) * 100);
       return { ...row, document, step, billedAmount, mismatch };
     }));
+
+    /** PDF global validé dont le total ne correspond plus au total du trimestre calculé par le backend. */
+    const studentSummaryStale = computed(() => {
+      const summary = studentInvoiceSummaryDocument.value;
+      if (summary?.status !== "GENERATED" || studentTotal.value === null) return false;
+      return Math.round(Number(summary.totalAmount) * 100) !== Math.round(Number(studentTotal.value) * 100);
+    });
 
     const studentInvoiceSteps = computed(() => {
       const steps = STUDENT_INVOICE_STEPS.map((step) => ({
@@ -2570,25 +2640,33 @@ const app = createApp({
           : musicianForm.bandIds.includes(band.id);
         band.memberIds = uniqueIds(band.memberIds);
         const contains = band.memberIds.includes(musicianId);
+        const wasFormer = (band.memberLeaves || []).some((leave) => leave.musicianId === musicianId);
         if (shouldContain && !contains) {
           band.memberIds = uniqueIds([...band.memberIds, musicianId]);
-          const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
-          band.memberJoins = [
-            ...(band.memberJoins || []).filter((join) => join.musicianId !== musicianId),
-            ...(termId ? [{ musicianId, joinedTermId: termId }] : []),
-          ];
+          band.memberLeaves = (band.memberLeaves || []).filter((leave) => leave.musicianId !== musicianId);
+          // Un ancien membre qui revient garde son trimestre d'entrée.
+          if (!wasFormer) {
+            const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
+            band.memberJoins = [
+              ...(band.memberJoins || []).filter((join) => join.musicianId !== musicianId),
+              ...(termId ? [{ musicianId, joinedTermId: termId }] : []),
+            ];
+          }
           changedBands.push(band);
         }
         if (!shouldContain && contains) {
           band.memberIds = uniqueIds(band.memberIds.filter((id) => id !== musicianId));
-          band.memberJoins = (band.memberJoins || []).filter((join) => join.musicianId !== musicianId);
+          const leftTermId = defaultLeaveTermId(state.settings.terms, state.settings.year, memberJoinTermsOf(band)[musicianId]);
+          if (leftTermId) band.memberLeaves = [...(band.memberLeaves || []), { musicianId, leftTermId }];
+          else band.memberJoins = (band.memberJoins || []).filter((join) => join.musicianId !== musicianId);
           changedBands.push(band);
         }
       });
 
       const savedBands = await Promise.all(changedBands.map((band) => requestResource("PUT", `bands/${band.id}/members`, {
         memberIds: band.memberIds,
-        memberJoins: toMemberJoins(band.memberIds, memberJoinTermsOf(band)),
+        memberJoins: toMemberJoins([...band.memberIds, ...Object.keys(memberLeaveTermsOf(band))], memberJoinTermsOf(band)),
+        memberLeaves: toMemberLeaves(memberLeaveTermsOf(band)),
       })));
       savedBands.filter(Boolean).forEach((savedBand) => {
         const band = state.bands.find((item) => item.id === savedBand.id);
@@ -2691,6 +2769,7 @@ const app = createApp({
         durationMinutes: band.durationMinutes || DEFAULT_GROUP_MINUTES,
         memberIds: uniqueIds(band.memberIds),
         memberJoinTerms: memberJoinTermsOf(band),
+        memberLeaveTerms: memberLeaveTermsOf(band),
       });
       groupFormSnapshot.value = JSON.stringify(groupForm);
     }
@@ -2727,6 +2806,7 @@ const app = createApp({
         durationMinutes: DEFAULT_GROUP_MINUTES,
         memberIds: [],
         memberJoinTerms: {},
+        memberLeaveTerms: {},
       });
       groupFormSnapshot.value = JSON.stringify(groupForm);
     }
@@ -2765,7 +2845,8 @@ const app = createApp({
         startTime: groupForm.startTime || null,
         durationMinutes: groupForm.type === "workshop" ? null : groupForm.durationMinutes,
         memberIds: uniqueIds(groupForm.memberIds),
-        memberJoins: toMemberJoins(groupForm.memberIds, groupForm.memberJoinTerms),
+        memberJoins: toMemberJoins([...groupForm.memberIds, ...Object.keys(groupForm.memberLeaveTerms)], groupForm.memberJoinTerms),
+        memberLeaves: toMemberLeaves(groupForm.memberLeaveTerms),
       };
       const savedBand = await requestResource(
         existing ? "PUT" : "POST",
@@ -2912,15 +2993,40 @@ const app = createApp({
     function toggleGroupMember(musicianId) {
       if (!can("GROUPS_WRITE")) return;
       const joinTerms = { ...groupForm.memberJoinTerms };
+      const leaveTerms = { ...groupForm.memberLeaveTerms };
       if (groupForm.memberIds.includes(musicianId)) {
         groupForm.memberIds = groupForm.memberIds.filter((id) => id !== musicianId);
-        delete joinTerms[musicianId];
+        // Un membre enregistré qui part devient ancien membre : sa cotisation reste comptée avant sa sortie.
+        // Un musicien coché par erreur dans cette fiche est simplement retiré.
+        const savedMember = Boolean(selectedGroup.value?.memberIds?.includes(musicianId));
+        const leftTermId = savedMember ? defaultLeaveTermId(state.settings.terms, state.settings.year, joinTerms[musicianId]) : "";
+        if (leftTermId) leaveTerms[musicianId] = leftTermId;
+        else delete joinTerms[musicianId];
+      } else if (leaveTerms[musicianId]) {
+        delete leaveTerms[musicianId];
+        groupForm.memberIds = uniqueIds([...groupForm.memberIds, musicianId]);
       } else {
         groupForm.memberIds = uniqueIds([...groupForm.memberIds, musicianId]);
         const termId = defaultJoinTermId(state.settings.terms, state.settings.year);
         if (termId) joinTerms[musicianId] = termId;
       }
       groupForm.memberJoinTerms = joinTerms;
+      groupForm.memberLeaveTerms = leaveTerms;
+    }
+
+    /** "" retire complètement l'ancien membre (il n'a jamais fait partie du groupe). */
+    function setGroupMemberLeaveTerm(musicianId, termId) {
+      if (!can("GROUPS_WRITE")) return;
+      const leaveTerms = { ...groupForm.memberLeaveTerms };
+      if (termId) {
+        leaveTerms[musicianId] = termId;
+      } else {
+        delete leaveTerms[musicianId];
+        const joinTerms = { ...groupForm.memberJoinTerms };
+        delete joinTerms[musicianId];
+        groupForm.memberJoinTerms = joinTerms;
+      }
+      groupForm.memberLeaveTerms = leaveTerms;
     }
 
     function setGroupMemberJoinTerm(musicianId, termId) {
@@ -3027,7 +3133,7 @@ const app = createApp({
     }
 
     function documentDownloadUrl(document) {
-      return document?.id ? `${apiBase.value}/documents/${document.id}` : "";
+      return document?.id ? `${API_BASE}/documents/${document.id}` : "";
     }
 
     function documentForMusician(musicianId) {
@@ -3104,10 +3210,18 @@ const app = createApp({
       }))) return;
       markingStudentInvoicesSent.value = true;
       try {
-        const updated = await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/sent`, null, {
-          errorMessage: "Les factures n’ont pas pu être marquées comme envoyées",
-          preserveApiStatus: true,
-        });
+        const toSend = studentInvoicesToSend.value;
+        const generatedCount = studentInvoiceDocuments.value.filter((document) => document.status === "GENERATED").length;
+        // Le marquage groupé du backend prend toutes les factures validées : en cas d'écart, on marque une à une.
+        const updated = toSend.length === generatedCount
+          ? await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/sent`, null, {
+            errorMessage: "Les factures n’ont pas pu être marquées comme envoyées",
+            preserveApiStatus: true,
+          })
+          : (await Promise.all(toSend.map((document) => requestResource("POST", `documents/${document.id}/sent`, null, {
+            errorMessage: "Une facture n’a pas pu être marquée comme envoyée",
+            preserveApiStatus: true,
+          })))).filter(Boolean);
         if (updated) {
           if (state.settings.year === year && selectedTerm.value.id === term.id) updated.forEach(replaceLoadedDocument);
           showToast(updated.length ? `${updated.length} facture(s) marquée(s) comme envoyée(s)` : "Aucune nouvelle facture à marquer comme envoyée", "success");
@@ -3129,10 +3243,35 @@ const app = createApp({
     async function cancelFinalDocument(document, reason) {
       const updated = await requestResource("POST", `documents/${document.id}/cancel`, { reason }, { successMessage: "Document annulé", errorMessage: "Annulation impossible" });
       if (updated) {
+        // Une facture annulée n'est plus en cours : elle ne reste que dans l'historique.
+        studentInvoiceDocuments.value = studentInvoiceDocuments.value.filter((item) => item.id !== updated.id);
         replaceLoadedDocument(updated);
+        if (studentInvoiceSummaryDocument.value?.id === updated.id) studentInvoiceSummaryDocument.value = null;
         documentHistory.value.push(updated);
       }
       return Boolean(updated);
+    }
+
+    /** Refait le PDF global d'un trimestre dont toutes les factures sont validées (après annulation de l'ancien). */
+    async function rebuildStudentInvoiceSummary() {
+      if (!can("BILLING_PRINT") || !ensureYearNotClosed("L'émission est verrouillée")) return;
+      const year = state.settings.year;
+      const term = selectedTerm.value;
+      if (!(await askConfirmation({
+        eyebrow: `${term.name} ${year}`,
+        title: "Refaire le PDF global ?",
+        message: "Il reprend les montants actuels du trimestre et est validé définitivement.",
+        confirmLabel: "Refaire le PDF global",
+      }))) return;
+      const summary = await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/summary`, null, {
+        errorMessage: "PDF global non généré côté backend",
+      });
+      if (!summary) return;
+      const documents = await requestResource("POST", `accounting-years/${year}/terms/${term.id}/student-invoices/finalize`, null, {
+        successMessage: "PDF global refait et validé",
+        errorMessage: "Validation du PDF global impossible",
+      });
+      if (documents) await loadTermDocuments(year, term.id);
     }
 
     async function correctFinalDocument(document, reason) {
@@ -3575,7 +3714,7 @@ const app = createApp({
       }
       authLoading.value = true;
       try {
-        const response = await fetch(`${apiBase.value}/auth/login/2fa`, {
+        const response = await fetch(`${API_BASE}/auth/login/2fa`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -4242,7 +4381,7 @@ const app = createApp({
       }
       authLoading.value = true;
       try {
-        const response = await fetch(`${apiBase.value}/auth/login`, {
+        const response = await fetch(`${API_BASE}/auth/login`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -4303,8 +4442,7 @@ const app = createApp({
       }
     }
 
-    function saveApiBase() {
-      localStorage.setItem("compta-zik-api", apiBase.value);
+    function saveAccountingYear() {
       localStorage.setItem("compta-zik-year", String(accountingYearInput.value));
       if (authSession.value) loadFromApi();
     }
@@ -4608,7 +4746,6 @@ const app = createApp({
       isFirstTerm,
       weeks,
       allYearWeeks,
-      apiBase,
       accountingYearInput,
       copySourceYear,
       apiStatus,
@@ -4718,6 +4855,8 @@ const app = createApp({
       setMusicianWorkshop,
       toggleGroupMember,
       setGroupMemberJoinTerm,
+      setGroupMemberLeaveTerm,
+      groupLeaveTermOptions,
       groupJoinTermOptions,
       pickGroup,
       startNewGroup,
@@ -4729,6 +4868,8 @@ const app = createApp({
       preparedStudentInvoices,
       studentInvoiceDocuments,
       studentInvoiceSummaryDocument,
+      studentSummaryStale,
+      rebuildStudentInvoiceSummary,
       teacherInvoiceRequestDocuments,
       teacherEndWeeks,
       documentHistory,
@@ -4923,7 +5064,7 @@ const app = createApp({
       nextInstallmentNumber,
       isSlotDisabled,
       slotTakenByOtherMusician,
-      saveApiBase,
+      saveAccountingYear,
       saveProfile,
       selectAvatarFile,
       openAvatarCrop,
@@ -5319,9 +5460,8 @@ const app = createApp({
           </div>
         </form>
         <div v-if="!isAuthenticated && !mfaChallenge.active" class="api-form login-api">
-          <input v-model="apiBase" aria-label="Base API" />
           <input type="number" v-model.number="accountingYearInput" min="2000" max="2100" aria-label="Année" />
-          <button @click="saveApiBase">Appliquer</button>
+          <button @click="saveAccountingYear">Appliquer</button>
         </div>
       </section>
       <div class="toast-stack" aria-live="polite">
@@ -6266,8 +6406,9 @@ const app = createApp({
                   <input v-model="groupSearch" class="search" type="search" placeholder="Filtrer les musiciens" aria-label="Filtrer les musiciens" />
                   <ul v-if="groupMemberRows.length" class="member-checklist">
                     <template v-for="row in groupMemberRows" :key="row.musician.id">
+                      <li v-if="row.firstFormer" class="member-separator" aria-hidden="true">Anciens membres</li>
                       <li v-if="row.firstOther" class="member-separator" aria-hidden="true">Autres musiciens</li>
-                      <li :class="{ 'member-joined-row': row.checked && groupJoinTermOptions.length }">
+                      <li :class="{ 'member-joined-row': (row.checked || row.former) && groupJoinTermOptions.length }">
                         <label :class="['member-check', { checked: row.checked }]">
                           <input type="checkbox" :checked="row.checked" :disabled="!can('GROUPS_WRITE')" @change="toggleGroupMember(row.musician.id)" />
                           <span class="person-avatar" aria-hidden="true">{{ personInitials(row.musician) }}</span>
@@ -6291,6 +6432,21 @@ const app = createApp({
                             </select>
                           </label>
                           <small v-if="groupForm.memberJoinTerms[row.musician.id]">sans cotisation annuelle</small>
+                        </div>
+                        <div v-if="row.former && groupJoinTermOptions.length" class="member-join">
+                          <label>
+                            <span>Ne fait plus partie du groupe depuis</span>
+                            <select
+                              :value="groupForm.memberLeaveTerms[row.musician.id] || ''"
+                              :disabled="!can('GROUPS_WRITE')"
+                              :aria-label="'Trimestre de sortie de ' + fullName(row.musician)"
+                              @change="setGroupMemberLeaveTerm(row.musician.id, $event.target.value)"
+                            >
+                              <option v-for="term in groupLeaveTermOptions(row.musician.id)" :key="term.id" :value="term.id">{{ term.name }}</option>
+                              <option value="">— retirer du groupe (jamais membre)</option>
+                            </select>
+                          </label>
+                          <small>{{ groupForm.memberJoinTerms[row.musician.id] ? 'Compté de son entrée à sa sortie' : 'Cotisation annuelle conservée' }}</small>
                         </div>
                       </li>
                     </template>
@@ -6468,12 +6624,12 @@ const app = createApp({
                     {{ studentStepCount('NONE') ? 'Prévisualiser les factures' : 'Régénérer les brouillons' }}
                   </button>
                   <button v-if="studentStepCount('DRAFT')" class="danger-outline-button" :disabled="yearClosed" @click="finalizeAllStudentInvoices">Valider définitivement ({{ studentStepCount('DRAFT') }})</button>
-                  <button v-if="studentInvoicesToSend.length" :class="studentStepCount('NONE') || studentStepCount('DRAFT') ? 'ghost-button' : 'primary-button'" :disabled="markingStudentInvoicesSent || yearClosed" @click="markAllStudentInvoicesSent">
+                  <button v-if="studentInvoicesToSend.length && studentInvoiceSummaryDocument && !studentSummaryStale" :class="studentStepCount('NONE') || studentStepCount('DRAFT') ? 'ghost-button' : 'primary-button'" :disabled="markingStudentInvoicesSent || yearClosed" @click="markAllStudentInvoicesSent">
                     {{ markingStudentInvoicesSent ? 'Marquage en cours…' : 'Marquer envoyées (' + studentInvoicesToSend.length + ')' }}
                   </button>
                   <span v-if="studentInvoiceMismatchCount" class="billing-flow-mismatch">
                     <svg aria-hidden="true"><use href="#icon-warning"></use></svg>
-                    {{ countLabel(studentInvoiceMismatchCount, 'facture ne correspond', 'factures ne correspondent') }} plus aux présences : à corriger.
+                    {{ countLabel(studentInvoiceMismatchCount, 'facture ne correspond', 'factures ne correspondent') }} plus au montant dû : à corriger ou annuler.
                   </span>
                   <span v-else-if="!studentStepCount('NONE') && !studentStepCount('DRAFT') && !studentInvoicesToSend.length && billableStudentRows.length" class="billing-flow-done">
                     <svg aria-hidden="true"><use href="#icon-check"></use></svg>
@@ -6483,8 +6639,28 @@ const app = createApp({
                     <svg aria-hidden="true"><use href="#icon-download"></use></svg>
                     PDF global
                   </a>
+                  <button
+                    v-if="!studentInvoiceSummaryDocument && !studentStepCount('NONE') && !studentStepCount('DRAFT') && (studentStepCount('GENERATED') || studentStepCount('SENT'))"
+                    class="primary-button"
+                    :disabled="yearClosed"
+                    @click="rebuildStudentInvoiceSummary"
+                  >Refaire le PDF global</button>
                 </div>
-                <p v-if="studentInvoicesToSend.length && can('BILLING_PRINT')" class="billing-flow-note">Transmettez le PDF global au service de facturation, puis marquez les factures validées comme envoyées.</p>
+                <p v-if="studentSummaryStale" class="billing-flow-stale">
+                  <span class="billing-flow-mismatch">
+                    <svg aria-hidden="true"><use href="#icon-warning"></use></svg>
+                    Le PDF global validé ({{ billingMoney(studentInvoiceSummaryDocument.totalAmount) }}) ne correspond plus au total du trimestre : ne le transmettez pas.
+                  </span>
+                  <button v-if="can('BILLING_PRINT') && !yearClosed && documentReasonForm.documentId !== studentInvoiceSummaryDocument.id" type="button" class="small-button" @click="openDocumentReason(studentInvoiceSummaryDocument, 'cancel')">Annuler le PDF global…</button>
+                </p>
+                <form v-if="studentInvoiceSummaryDocument && documentReasonForm.documentId === studentInvoiceSummaryDocument.id" class="reason-form billing-summary-reason" @submit.prevent="submitDocumentReason(studentInvoiceSummaryDocument)">
+                  <label :for="'reason-' + studentInvoiceSummaryDocument.id">Motif de l’annulation</label>
+                  <input :id="'reason-' + studentInvoiceSummaryDocument.id" v-model="documentReasonForm.reason" required placeholder="Ex. : factures émises par erreur" />
+                  <button type="submit" class="small-button primary">Annuler le PDF global</button>
+                  <button type="button" class="small-button" @click="closeDocumentReason">Fermer</button>
+                  <small>Annulez d’abord les factures en écart, puis refaites le PDF global.</small>
+                </form>
+                <p v-if="studentInvoicesToSend.length && studentInvoiceSummaryDocument && !studentSummaryStale && can('BILLING_PRINT')" class="billing-flow-note">Transmettez le PDF global au service de facturation, puis marquez les factures validées comme envoyées.</p>
               </section>
             </div>
 
@@ -6515,7 +6691,8 @@ const app = createApp({
                     <span class="person-avatar" aria-hidden="true">{{ personInitials(item.musician) }}</span>
                     <span class="billing-name">
                       <strong>{{ fullName(item.musician) }}</strong>
-                      <small>Cours {{ billingMoney(item.courseDue) }}<template v-if="item.groupFee"> · cotisation {{ billingMoney(item.groupFee) }}</template></small>
+                      <small v-if="item.nothingDue">{{ item.step === 'SENT' ? 'Facturé ' + billingMoney(item.document.totalAmount) + ' · plus rien à payer ce trimestre' : 'Plus rien à payer ce trimestre' }}</small>
+                      <small v-else>Cours {{ billingMoney(item.courseDue) }}<template v-if="item.groupFee"> · cotisation {{ billingMoney(item.groupFee) }}</template></small>
                     </span>
                     <span class="billing-status">
                       <span v-if="item.step !== 'NONE'" :class="['doc-pill', item.document.status.toLowerCase()]">{{ documentStatusLabel(item.document.status) }}</span>
@@ -6528,7 +6705,8 @@ const app = createApp({
                     <span class="billing-actions">
                       <a v-if="item.document?.fileName && item.step !== 'NONE'" class="icon-pill" href="#" :aria-label="'PDF de la facture de ' + fullName(item.musician)" :title="'Télécharger le PDF'" @click.prevent="downloadDocument(item.document)">PDF</a>
                       <template v-if="can('BILLING_PRINT') && !yearClosed">
-                        <button v-if="item.mismatch" type="button" class="small-button primary" @click="openDocumentReason(item.document, 'correct')">Corriger</button>
+                        <button v-if="item.mismatch && item.nothingDue && item.step === 'GENERATED'" type="button" class="small-button primary" @click="openDocumentReason(item.document, 'cancel')">Annuler…</button>
+                        <button v-else-if="item.mismatch" type="button" class="small-button primary" @click="openDocumentReason(item.document, 'correct')">Corriger</button>
                         <button v-else-if="item.step === 'GENERATED'" type="button" class="small-button primary" :disabled="markingStudentInvoicesSent" @click="markDocumentSent(item.document)">Marquer envoyée</button>
                         <button v-else-if="item.step === 'SENT'" type="button" class="small-button" @click="openDocumentReason(item.document, 'correct')">Corriger</button>
                         <span v-if="item.step === 'GENERATED'" class="billing-row-menu">
@@ -7440,9 +7618,8 @@ const app = createApp({
               <span>Quarkus / Kotlin</span>
             </div>
             <div class="api-form">
-              <input v-model="apiBase" />
               <input type="number" v-model.number="accountingYearInput" min="2000" max="2100" />
-              <button @click="saveApiBase">Reconnecter</button>
+              <button @click="saveAccountingYear">Reconnecter</button>
             </div>
           </section>
         </section>

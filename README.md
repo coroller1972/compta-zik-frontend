@@ -26,7 +26,7 @@ http://localhost:8080/api
 
 Tant que l'API n'est pas disponible, l'interface bascule en mode demo avec des donnees factices.
 
-La base API peut etre changee dans l'ecran `Configuration`; elle est stockee dans `localStorage`.
+La base API est fixe (`/api`) et ne peut pas etre modifiee depuis l'interface.
 
 ## Calculs implementes
 
